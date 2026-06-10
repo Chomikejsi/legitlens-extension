@@ -86,10 +86,7 @@ function hasBankingIntent(snapshot, text, forms, pageType, checkoutFlow) {
   if ((pageType?.type === "login" || paymentStep) && bankIdentityText) return true;
   if ((sensitiveForm || paymentStep) && paymentCredentialText) return true;
   if (sensitiveForm && bankIdentityText) return true;
-  return forms.some((form) => {
-    const source = `${form.nearbyText || ""} ${(form.fields || []).map((field) => `${field.type} ${field.name} ${field.label}`).join(" ")}`.toLowerCase();
-    return /\b(blik|kod sms|cvv|cvc|iban|rachunek|przelew|numer karty|card number|karta kredytowa|karta platnicza)\b/.test(source);
-  });
+  return forms.some((form) => isBankLikeForm(form));
 }
 
 function hasCheckoutFlow(snapshot, pageType, text, paymentForm) {
@@ -109,8 +106,7 @@ function isPaymentForm(form) {
 
 function isBankLikeForm(form) {
   const fields = fieldSource(form);
-  const local = `${fields} ${form.nearbyText || ""}`;
-  return /\b(blik|sms|otp|totp|cvv|cvc|iban|rachunek|przelew|numer[-_ ]?karty|card[-_ ]?number|karta[-_ ]?(kredytowa|platnicza))\b/i.test(local);
+  return /\b(blik|sms|otp|totp|cvv|cvc|iban|numer[-_ ]?karty|card[-_ ]?number|karta[-_ ]?(kredytowa|platnicza))\b/i.test(fields);
 }
 
 function hasFieldMatch(form, pattern) {

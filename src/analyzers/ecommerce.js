@@ -7,7 +7,7 @@ export function analyzeEcommerceSignals(snapshot, context = {}) {
   const text = snapshot.text || "";
   const priceMatches = [...text.matchAll(/(?:\d{1,4}[,.]\d{2}|\d{2,5})\s?(?:z\u0142|zl|pln|eur|usd|gbp|€|\$)/gi)];
   const discountMatches = [...text.matchAll(/[-–]\s?(?:7\d|8\d|9\d)%|\b(?:70|80|90)%\s?(?:off|taniej|rabatu)/gi)];
-  const urgencyMatches = [...text.matchAll(/tylko dzis|ostatnia szansa|zostaly?\s+\d+\s+szt|limited offer|only today|last chance|konczy sie|pospiesz/gi)];
+  const urgencyMatches = [...fold(text).matchAll(/tylko dzis|ostatnia szansa|zostal(?:o|y|a)?\s+(?:tylko\s+)?\d+\s+(?:szt|sztuk|par|egzemplarzy)|limitowana oferta|limited offer|only today|last chance|konczy sie|pospiesz/gi)];
   const countdowns = snapshot.elements.filter((item) => /timer|countdown|odlicz/i.test(`${item.className} ${item.id}`) || /konczy sie za|ends in|time left/i.test(item.text));
   const dealsOrContent = isDealsOrContentPage(snapshot, context.pageType);
   const purchaseActions = `${snapshot.buttons.map((button) => button.text).join(" ")} ${snapshot.links.map((link) => `${link.text} ${link.href}`).join(" ")}`;
@@ -259,7 +259,12 @@ function collectDropshippingHints({ snapshot, text, platforms, discountMatches, 
     text,
     ...(snapshot.links || []).map((link) => `${link.text || ""} ${link.href || ""}`),
     ...(snapshot.images || []).map((image) => `${image.alt || ""} ${image.src || ""}`),
-    ...(snapshot.meta || []).map((item) => `${item.name || ""} ${item.property || ""} ${item.content || ""}`)
+    ...(snapshot.meta || []).map((item) => `${item.name || ""} ${item.property || ""} ${item.content || ""}`),
+    ...(snapshot.offerProfile?.struckPrices || []),
+    ...(snapshot.offerProfile?.packageOptions || []),
+    ...(snapshot.offerProfile?.countdownTexts || []),
+    ...(snapshot.offerProfile?.healthClaims || []),
+    ...(snapshot.offerProfile?.socialProofClaims || [])
   ].join(" "));
   const reasons = [];
   let score = 0;
@@ -326,6 +331,57 @@ function collectDropshippingHints({ snapshot, text, platforms, discountMatches, 
   if ((productSignals || commerceLike) && /(brak\s+marki|no\s+brand|generic|uniwersalny|bez\s+logo)/.test(source)) {
     score += 1;
     reasons.push("generic or no-brand product wording");
+  }
+
+  if (/(?:1|2|3|4)\s*[x×].{0,45}(?:-\s?\d{1,2}%|darmowa\s+wysylka|free\s+shipping)|kup\s+(?:2|3|4).{0,30}(?:taniej|rabatu|znizki)|quantity\s+discount|rabat\s+ilosciowy/.test(source)) {
+    score += 1;
+    reasons.push("multi-pack quantity discount pattern");
+  }
+
+  if (
+    /(?:1|2|3|4)\s*(?:para|pary|par|sztuka|sztuki|sztuk|zestaw|zestawy).{0,80}(?:oszczedzasz|gratis|najpopularniejs|najbardziej\s+oplacal|oferta\s+specjalna)/.test(source) &&
+    /(?:2|3|4)\s*(?:para|pary|par|sztuka|sztuki|sztuk|zestaw|zestawy)/.test(source)
+  ) {
+    score += 1;
+    reasons.push("tiered multi-pack pricing with savings prompts");
+  }
+
+  if (
+    /polecane\s+przez\s+(?:ortoped|lekarz|specjalist)|natychmiastowa\s+ulga|lagodz(?:i|ace)\s+bol|redukcj[ae]\s+nacisku|korekcj[ae]\s+postawy/.test(source) &&
+    (discountMatches.length || urgencyMatches.length || countdowns.length)
+  ) {
+    score += 1;
+    reasons.push("strong health or expert claims combined with sales pressure");
+  }
+
+  if (/\d{3,}\+?\s+zadowolonych\s+klientow.{0,40}(?:ostatni(?:ch)?\s+)?\d+\s+miesiecy/.test(source)) {
+    score += 1;
+    reasons.push("large recent-customer claim used as social proof");
+  }
+
+  if (/(?:bonus|gratis).{0,35}(?:ebook|e-book|poradnik|kurs|prezent)/.test(source) && (discountMatches.length || urgencyMatches.length)) {
+    score += 1;
+    reasons.push("digital bonus bundled with a pressured product offer");
+  }
+
+  if (/(?:opinie|reviews?)\s*[:(]?\s*(?:[1-9]\d{3,}|[1-9]\d{2}\s?[+])/i.test(source) && /wentylator|solar|usb|gadzet|gadget|masazer|odstraszacz|projektor|mini\s+drukarka|lokalizator|trymer|organizer|lampka/.test(source)) {
+    score += 1;
+    reasons.push("unusually high review count for a generic novelty product");
+  }
+
+  if (/czapk[ai].{0,40}(?:wentylator|solar|slonecz)|wentylator.{0,40}czapk|solar\s+fan\s+cap|usb\s+fan\s+cap/.test(source)) {
+    score += 2;
+    reasons.push("generic novelty product commonly resold across marketplaces");
+  }
+
+  if (/(?:90|100|120)\s+dni.{0,40}(?:zwrot|gwarancj|money\s*back)|platn[aejy].{0,30}(?:gwarancj|ochron[ae]|ubezpieczen)/.test(source)) {
+    score += 1;
+    reasons.push("extended guarantee or paid protection used as a sales upsell");
+  }
+
+  if (/magazyn\s+w\s+ue|eu\s+warehouse|express\s+dostawa|express\s+delivery/.test(source) && (discountMatches.length || urgencyMatches.length || countdowns.length)) {
+    score += 1;
+    reasons.push("local-warehouse or express-delivery claim combined with sales pressure");
   }
 
   return { score, reasons };
