@@ -711,6 +711,52 @@ const cases = [
       result.smartReview.importantRiskSignals.some((item) => item.id === "ecommerce-possible-dropshipping")
   },
   {
+    name: "generic solar fan cap offer is flagged as possible dropshipping",
+    snapshot: page("https://pl.vivva.eu/products/solcap", "Czapka z wentylatorem zasilana energia sloneczna SOLCAP Opinie: 1300 1x 88 zl 2x -10% 3x -20% cena 189 zl teraz 88 zl -53% Najnizsza cena Platnosc przy odbiorze Magazyn w UE EXPRESS dostawa Mozliwosc zwrotu pieniedzy w ciagu 90 dni Chron swoj produkt dzieki 3-letniej gwarancji 13 zl Dodaj do koszyka", {
+      buttons: [button("Dodaj do koszyka", "https://pl.vivva.eu/cart")],
+      elements: [
+        { text: "Opinie: 1300", className: "reviews", id: "reviews", selector: "#reviews", hasLink: false },
+        { text: "Zamow w ciagu 8h 47m", className: "countdown", id: "timer", selector: "#timer", hasLink: false }
+      ],
+      links: [
+        link("https://pl.vivva.eu/polityka-prywatnosci", "Polityka prywatnosci"),
+        link("https://pl.vivva.eu/zwroty", "Zwroty")
+      ]
+    }),
+    expect: (result) =>
+      result.pageType.type === "ecommerce" &&
+      hasSignal(result, "ecommerce-possible-dropshipping")
+  },
+  {
+    name: "tiered orthopedic shoe offer is flagged as possible dropshipping",
+    snapshot: page("https://skleportoflex.pl/products/ortoflex-glides", "ORTOFLEX Glides ergonomiczne buty lagodzace bol 5000+ zadowolonych klientow w ciagu ostatnich 2 miesiecy Polecane przez ortopedow Natychmiastowa ulga w bolu Odciazenie dzieki amortyzowanej podeszwie Bonus darmowy ebook Zostalo tylko 9 par w magazynie Wyprzedaz do -70% 1 para oszczedzasz 160 zl 2 pary oszczedzasz 361 zl najpopularniejsze 3 pary oszczedzasz 584 zl oferta specjalna cena 139 zl Dodaj do koszyka", {
+      resources: [{ url: "https://cdn.shopify.com/s/files/1/2222/theme.js", type: "script" }],
+      buttons: [button("Dodaj do koszyka", "https://skleportoflex.pl/cart")],
+      links: [
+        link("https://skleportoflex.pl/policies/privacy-policy", "Polityka prywatnosci"),
+        link("https://skleportoflex.pl/policies/refund-policy", "Zwroty")
+      ]
+    }),
+    expect: (result) =>
+      result.pageType.type === "ecommerce" &&
+      hasSignal(result, "ecommerce-possible-dropshipping")
+  },
+  {
+    name: "ordinary footwear shop with one expert claim is not dropshipping",
+    snapshot: page("https://trusted-shoes.example/products/walking-shoe", "Buty spacerowe polecane przez specjalistow cena 299 zl Dostawa 2 dni Zwroty 30 dni Regulamin Polityka prywatnosci NIP 1234567890 Kontakt sklep@trusted-shoes.example Dodaj do koszyka", {
+      resources: [{ url: "https://cdn.shopify.com/s/files/1/3333/theme.js", type: "script" }],
+      buttons: [button("Dodaj do koszyka", "https://trusted-shoes.example/cart")],
+      links: [
+        link("https://trusted-shoes.example/policies/privacy-policy", "Polityka prywatnosci"),
+        link("https://trusted-shoes.example/policies/refund-policy", "Zwroty"),
+        link("https://trusted-shoes.example/policies/terms-of-service", "Regulamin")
+      ]
+    }),
+    expect: (result) =>
+      result.pageType.type === "ecommerce" &&
+      !hasSignal(result, "ecommerce-possible-dropshipping")
+  },
+  {
     name: "Pikseland product page is ecommerce not banking",
     snapshot: page("https://pikseland.pl/products/konsola-retro?variant=50520716902664", "PIKSELAND Konsola Retro Plug Play 2 Pady Produkt Cena 239,99 z\u0142 DARMOWA DOSTAWA Dodaj do koszyka Opinie Polityka prywatnosci Warunki swiadczenia uslug Polityka zwrotu kosztow Polityka wysylki BLIK przelew karta", {
       links: [
@@ -806,6 +852,31 @@ const cases = [
       result.smartReview.contextLabel === "Sklep lub produkt" &&
       !result.securityContext.sensitiveCategories.includes("payment") &&
       result.smartReview.suggestedScore >= 60
+  },
+  {
+    name: "ventilation catalog with transfer wording is ecommerce, not banking",
+    snapshot: page("https://www.iwentylatory.pl/wentylatory-lazienkowe-x2s16271", "iWENTYLATORY wentylatory lazienkowe katalog montaz kalkulator wentylatorow porady blog magazyn we Wroclawiu kontakt cena produkt dostawa platnosc przy odbiorze przelew tradycyjny zarejestruj sie i otrzymaj kupon rabatowy", {
+      links: [
+        link("https://www.iwentylatory.pl/regulamin", "Regulamin"),
+        link("https://www.iwentylatory.pl/polityka-prywatnosci", "Polityka prywatnosci"),
+        link("https://www.iwentylatory.pl/dostawa-i-platnosci", "Dostawa i platnosci")
+      ],
+      forms: [{
+        action: "https://www.iwentylatory.pl/szukaj",
+        isHttpsAction: true,
+        method: "get",
+        selector: "form.search",
+        fields: [{ type: "search", name: "q", label: "Wpisz nazwe lub kod produktu" }],
+        isSensitive: false,
+        nearbyText: "Szukaj wentylatorow"
+      }],
+      buttons: [button("Dodaj do koszyka", "https://www.iwentylatory.pl/koszyk")]
+    }),
+    expect: (result) =>
+      result.pageType.type === "ecommerce" &&
+      result.smartReview.contextLabel === "Sklep lub produkt" &&
+      !result.securityContext.sensitiveCategories.includes("banking") &&
+      !hasSignal(result, "banking-financial-page-unofficial-domain")
   },
   {
     name: "shop company data can live on linked legal pages",

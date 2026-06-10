@@ -2,12 +2,23 @@ import { runAnalyzers } from "../analyzers/index.js";
 import { translateEvidencePl, translateFreeTextPl, translateTextPl, translateTitlePl } from "../core/plTranslations.js";
 import { onlySignalGroups, scoreSignals } from "../core/scoring.js";
 import { createSmartReview } from "../core/smartReview.js";
+let GEMINI_API_KEY = "";
+
+try {
+  ({ GEMINI_API_KEY } = await import("../../config.local.js"));
+} catch {
+  // The local scanner remains fully available when optional AI config is absent.
+}
 
 const scanButton = document.querySelector("#scan-button");
 const languageButtons = [...document.querySelectorAll("[data-lang]")];
 const statusBox = document.querySelector("#status");
 const resultBox = document.querySelector("#result");
+const GEMINI_MODEL = "gemini-2.5-flash-lite";
+const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+const GEMINI_CACHE_TTL = 30 * 60 * 1000;
 let lastResult = null;
+let activeScanId = 0;
 let lang = localStorage.getItem("legitlens-lang") || "pl";
 
 scanButton.addEventListener("click", scanCurrentTab);
@@ -23,6 +34,7 @@ languageButtons.forEach((button) => {
 });
 
 async function scanCurrentTab() {
+  const scanId = ++activeScanId;
   setLoading(true);
   setStatus(ui("scanning"));
   resultBox.classList.add("is-hidden");
@@ -69,11 +81,14 @@ async function scanCurrentTab() {
       allSignals,
       visibleSignals,
       signalsById: Object.fromEntries(allSignals.map((item) => [item.id, item])),
-      scoring
+      scoring,
+      geminiAnalysis: readGeminiCache(snapshot.url) || { status: "loading" }
     };
 
     renderResult(lastResult);
     setStatus("");
+    setLoading(false);
+    void runGeminiAnalysisInBackground(lastResult, scanId, tab.windowId);
   } catch (error) {
     renderError(ui("scanFailedTitle"), explainScanError(error));
     setStatus("", true);
@@ -85,8 +100,9 @@ async function scanCurrentTab() {
 function renderResult(result) {
   const { scoring, snapshot, securityContext } = result;
   const smartReview = createSmartReview(result, lang);
-  const finalScore = smartReview.suggestedScore;
-  const finalStatus = smartReview.verdict;
+  const displayedContext = resolveDisplayedContext(result, smartReview);
+  const finalScore = getDisplayedScore(result, smartReview);
+  const finalStatus = statusFromScore(finalScore);
   const tone = scoreTone(finalScore);
   const visibleSignals = buildVisibleSignalsForUi(result, smartReview);
 
@@ -98,11 +114,14 @@ function renderResult(result) {
       </div>
       <div>
         <p class="eyebrow">${escapeHtml(snapshot.hostname)}</p>
-        <p class="context">${escapeHtml(smartReview.contextLabel)}</p>
+        <p class="context">${escapeHtml(displayedContext.label)}</p>
         <h2>${escapeHtml(statusLabel(finalStatus))}</h2>
         <p>${escapeHtml(localizeFreeText(smartReview.summary))}</p>
+        <small class="score-source">${escapeHtml(scoreSourceLabel(result.geminiAnalysis))}</small>
       </div>
     </section>
+
+    ${renderGeminiAnalysis(result.geminiAnalysis)}
 
     <section class="safety-note">
       <span>${escapeHtml(ui("safetyNoteTitle"))}</span>
@@ -134,8 +153,8 @@ function renderResult(result) {
           <span>HTTPS</span><strong>${escapeHtml(connectionStatus(scoring))}</strong>
           <span>${escapeHtml(ui("forms"))}</span><strong>${escapeHtml(formStatus(scoring))}</strong>
           <span>${escapeHtml(ui("links"))}</span><strong>${escapeHtml(linkStatus(scoring))}</strong>
-          <span>${escapeHtml(ui("detectedContext"))}</span><strong>${escapeHtml(smartReview.contextLabel)}</strong>
-          <span>${escapeHtml(ui("confidence"))}</span><strong>${escapeHtml(`${Math.round(smartReview.contextConfidence * 100)}%`)}</strong>
+          <span>${escapeHtml(ui("detectedContext"))}</span><strong>${escapeHtml(displayedContext.label)}</strong>
+          <span>${escapeHtml(ui("confidence"))}</span><strong>${escapeHtml(`${Math.round(displayedContext.confidence * 100)}%`)}</strong>
         </div>
         ${renderLayerBars(scoring.layers)}
         ${renderDetailList(ui("manualChecks"), smartReview.manualChecks)}
@@ -143,6 +162,672 @@ function renderResult(result) {
     </details>
   `;
   resultBox.classList.remove("is-hidden");
+}
+
+async function runGeminiAnalysisInBackground(result, scanId, windowId) {
+  if (result.geminiAnalysis?.status === "success" && result.geminiAnalysis?.cached) return;
+
+  try {
+    const smartReview = createSmartReview(result, lang);
+    const scanData = buildGeminiScanData(result, smartReview);
+    const visualContext = shouldUseVisualAnalysis(result)
+      ? await captureVisualContext(windowId)
+      : null;
+    const data = await analyzeWithGemini(scanData, visualContext);
+    data.analysis_mode = visualContext ? "technical_and_visual" : "technical";
+    if (scanId !== activeScanId || lastResult !== result) return;
+
+    result.geminiAnalysis = {
+      status: "success",
+      data,
+      adjustedScore: calculateGeminiAdjustedScore(smartReview.suggestedScore, data, result),
+      cached: false
+    };
+    writeGeminiCache(result.snapshot.url, result.geminiAnalysis);
+  } catch (error) {
+    console.warn("Gemini analysis unavailable:", error);
+    if (scanId !== activeScanId || lastResult !== result) return;
+    result.geminiAnalysis = {
+      status: "error",
+      message: ui("aiUnavailable")
+    };
+  }
+
+  renderResult(result);
+}
+
+function shouldUseVisualAnalysis(result) {
+  if (result.pageType?.type !== "ecommerce" || hasHardSensitiveContext(result)) return false;
+  if (/(?:\/|^)(?:account|konto|orders?|zamowienia|checkout|cart|koszyk|payment|platnosc|login|signin)(?:\/|$|\?)/i.test(result.snapshot.url || "")) {
+    return false;
+  }
+  const sensitiveCategories = result.securityContext?.sensitiveCategories || [];
+  if (sensitiveCategories.some((item) => ["banking", "payment", "login", "crypto", "health", "medical", "government"].includes(item))) {
+    return false;
+  }
+  return buildCommerceIndicators(result).length >= 2;
+}
+
+async function captureVisualContext(windowId) {
+  try {
+    const dataUrl = await chrome.tabs.captureVisibleTab(windowId, {
+      format: "jpeg",
+      quality: 55
+    });
+    const match = /^data:(image\/jpeg);base64,(.+)$/i.exec(dataUrl || "");
+    if (!match || match[2].length > 2_500_000) return null;
+    return { mimeType: match[1], data: match[2] };
+  } catch (error) {
+    console.warn("Visual analysis unavailable:", error);
+    return null;
+  }
+}
+
+function getDisplayedScore(result, smartReview) {
+  const adjustedScore = result.geminiAnalysis?.adjustedScore;
+  return Number.isFinite(adjustedScore) ? adjustedScore : smartReview.suggestedScore;
+}
+
+function resolveDisplayedContext(result, smartReview) {
+  const localContext = {
+    label: smartReview.contextLabel,
+    confidence: smartReview.contextConfidence
+  };
+  const analysis = result.geminiAnalysis;
+  const aiContext = analysis?.status === "success" ? analysis.data?.page_context : "";
+  const aiConfidence = Number(analysis?.data?.page_context_confidence) || 0;
+
+  if (!aiContext || aiConfidence < 70) return localContext;
+  if (aiContext === "generic" && smartReview.contextConfidence >= 0.7) return localContext;
+  if (hasHardSensitiveContext(result) && !["banking", "payment", "login", "crypto"].includes(aiContext)) {
+    return localContext;
+  }
+
+  return {
+    label: aiPageContextLabel(aiContext),
+    confidence: aiConfidence / 100
+  };
+}
+
+function hasHardSensitiveContext(result) {
+  const banking = result.securityContext?.bankingContext;
+  if (banking?.isOfficialBankingDomain || banking?.possibleBankingImpersonation) return true;
+
+  const sensitiveField = (result.snapshot.forms || []).some((form) => {
+    const fields = (form.fields || []).map((field) => `${field.type || ""} ${field.name || ""} ${field.label || ""}`).join(" ");
+    return /\b(password|passwd|haslo|cvv|cvc|iban|blik|sms|otp|totp|card[-_ ]?number|numer[-_ ]?karty|seed|private[-_ ]?key|recovery[-_ ]?phrase)\b/i.test(fields);
+  });
+  if (sensitiveField) return true;
+
+  return result.allSignals.some((item) => (
+    (item.severity === "high" || item.severity === "critical") &&
+    /banking-possible-impersonation|forms-login-on-impersonation|forms-password-http|forms-card|forms-code|forms-seed|polish-scam|typo-brand-impersonation/i.test(item.id)
+  ));
+}
+
+function aiPageContextLabel(context) {
+  const labels = {
+    pl: {
+      banking: "Bankowość lub finanse",
+      payment: "Płatność",
+      login: "Logowanie lub konto",
+      marketplace: "Marketplace",
+      courier: "Kurier / przesyłka",
+      ecommerce: "Sklep lub produkt",
+      saas: "Aplikacja internetowa",
+      news: "Portal informacyjny",
+      article: "Artykuł",
+      blog: "Blog",
+      wiki: "Encyklopedia / wiki",
+      search_engine: "Wyszukiwarka",
+      portfolio: "Portfolio",
+      documentation: "Dokumentacja",
+      streaming: "Streaming",
+      forum: "Forum",
+      gaming: "Gry",
+      community: "Społeczność",
+      business: "Strona firmowa",
+      education: "Edukacja",
+      government: "Strona urzędowa",
+      healthcare: "Zdrowie",
+      crypto: "Kryptowaluty",
+      social_media: "Media społecznościowe",
+      support: "Pomoc / wsparcie",
+      downloads: "Pobieranie plików",
+      productivity: "Narzędzie do pracy",
+      entertainment: "Rozrywka",
+      generic: "Zwykła strona"
+    },
+    en: {
+      banking: "Banking or finance",
+      payment: "Payment",
+      login: "Login or account",
+      marketplace: "Marketplace",
+      courier: "Courier or parcel",
+      ecommerce: "Shop or product",
+      saas: "Web application",
+      news: "News portal",
+      article: "Article",
+      blog: "Blog",
+      wiki: "Encyclopedia / wiki",
+      search_engine: "Search engine",
+      portfolio: "Portfolio",
+      documentation: "Documentation",
+      streaming: "Streaming",
+      forum: "Forum",
+      gaming: "Gaming",
+      community: "Community",
+      business: "Business website",
+      education: "Education",
+      government: "Government website",
+      healthcare: "Healthcare",
+      crypto: "Cryptocurrency",
+      social_media: "Social media",
+      support: "Support / help",
+      downloads: "Downloads",
+      productivity: "Productivity tool",
+      entertainment: "Entertainment",
+      generic: "General website"
+    }
+  };
+  return labels[lang]?.[context] || labels.en[context] || labels[lang].generic;
+}
+
+function statusFromScore(score) {
+  if (score >= 81) return "Safe";
+  if (score >= 61) return "Mostly safe";
+  if (score >= 31) return "Suspicious";
+  return "High risk";
+}
+
+function scoreSourceLabel(analysis) {
+  if (analysis?.status === "success") {
+    return analysis.cached ? ui("aiScoreCached") : ui("aiScoreIncluded");
+  }
+  if (analysis?.status === "loading") return ui("baseScoreAiPending");
+  return ui("baseScoreOnly");
+}
+
+function calculateGeminiAdjustedScore(baseScore, analysis, result) {
+  const strongLocalRisks = result.allSignals.filter((item) => (
+    item.type === "danger" &&
+    (item.severity === "high" || item.severity === "critical")
+  )).length;
+  const localPositiveCount = result.allSignals.filter((item) => item.type === "positive").length;
+  const localDropshippingSignal = result.allSignals.some((item) => item.id === "ecommerce-possible-dropshipping");
+  let adjustment = 0;
+
+  if (analysis.risk_level === "low" && localPositiveCount > 0) adjustment = 3;
+  if (analysis.risk_level === "medium") adjustment = strongLocalRisks ? -2 : 0;
+  if (analysis.risk_level === "high") adjustment = strongLocalRisks ? -6 : -2;
+  if (analysis.risk_level === "critical") adjustment = strongLocalRisks >= 2 ? -10 : -3;
+  if (analysis.business_model === "possible_dropshipping" && localDropshippingSignal) {
+    adjustment -= analysis.business_model_confidence >= 75 ? 4 : 2;
+  }
+
+  let adjustedScore = Math.max(0, Math.min(100, Math.round(baseScore + adjustment)));
+  if (baseScore > 30 && strongLocalRisks < 2) adjustedScore = Math.max(31, adjustedScore);
+  if (baseScore <= 30) adjustedScore = Math.min(30, adjustedScore);
+  return adjustedScore;
+}
+
+function readGeminiCache(url) {
+  try {
+    const raw = localStorage.getItem(geminiCacheKey(url));
+    if (!raw) return null;
+    const cached = JSON.parse(raw);
+    if (!cached?.savedAt || Date.now() - cached.savedAt > GEMINI_CACHE_TTL) {
+      localStorage.removeItem(geminiCacheKey(url));
+      return null;
+    }
+    return {
+      status: "success",
+      data: validateGeminiAnalysis(cached.data),
+      adjustedScore: Number(cached.adjustedScore),
+      cached: true
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeGeminiCache(url, analysis) {
+  try {
+    localStorage.setItem(geminiCacheKey(url), JSON.stringify({
+      savedAt: Date.now(),
+      data: analysis.data,
+      adjustedScore: analysis.adjustedScore
+    }));
+  } catch {
+    // Cache is optional; the scan remains fully functional without it.
+  }
+}
+
+function geminiCacheKey(url) {
+  let hash = 2166136261;
+  for (const character of String(url || "")) {
+    hash ^= character.charCodeAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `legitlens-gemini-v5-${(hash >>> 0).toString(16)}`;
+}
+
+function buildGeminiScanData(result, smartReview) {
+  const riskSignals = Array.isArray(smartReview.importantRiskSignals) && smartReview.importantRiskSignals.length
+    ? smartReview.importantRiskSignals
+    : result.allSignals.filter((item) => item.type === "danger" || item.type === "warning");
+  const positiveSignals = Array.isArray(smartReview.positiveSignals) && smartReview.positiveSignals.length
+    ? smartReview.positiveSignals
+    : result.allSignals.filter((item) => item.type === "positive");
+
+  return {
+    url: result.snapshot.url,
+    domain: result.snapshot.hostname,
+    https: result.snapshot.protocol === "https:",
+    currentScore: smartReview.suggestedScore,
+    detectedRisks: uniqueSignalTitles(riskSignals).slice(0, 12),
+    positiveSignals: uniqueSignalTitles(positiveSignals).slice(0, 12),
+    suspiciousKeywords: [
+      ...detectSuspiciousKeywords(result.snapshot),
+      ...buildPageContextIndicators(result),
+      ...buildCommerceIndicators(result)
+    ].slice(0, 24)
+  };
+}
+
+function buildPageContextIndicators(result) {
+  const indicators = [`lokalna klasyfikacja strony: ${result.pageType?.type || "generic"}`];
+  const forms = result.snapshot.forms || [];
+  const actions = normalizeGeminiKeywordText([
+    ...(result.snapshot.buttons || []).map((item) => item.text),
+    ...(result.snapshot.links || []).map((item) => item.text)
+  ].join(" "));
+
+  if (result.pageType?.type === "ecommerce" || /dodaj do koszyka|add to cart|produkt|cena|koszyk/.test(actions)) {
+    indicators.push("widoczny katalog produktów lub koszyk");
+  }
+  if (forms.some((form) => (form.fields || []).some((field) => /password|passwd|haslo/i.test(`${field.type} ${field.name} ${field.label}`)))) {
+    indicators.push("formularz zawiera pole hasła");
+  }
+  if (forms.some((form) => (form.fields || []).some((field) => /cvv|cvc|iban|blik|otp|card|numer.?karty/i.test(`${field.type} ${field.name} ${field.label}`)))) {
+    indicators.push("formularz zawiera pola płatnicze lub jednorazowy kod");
+  }
+  if (result.securityContext?.bankingContext?.isOfficialBankingDomain) indicators.push("oficjalna domena bankowa lub płatnicza");
+  if (result.securityContext?.bankingContext?.possibleBankingImpersonation) indicators.push("lokalny detektor podejrzewa podszywanie pod bank");
+  return indicators;
+}
+
+function buildCommerceIndicators(result) {
+  if (result.pageType?.type !== "ecommerce") return [];
+  const indicators = [];
+  const signalIds = new Set(result.allSignals.map((item) => item.id));
+  const source = normalizeGeminiKeywordText([
+    result.snapshot.title,
+    result.snapshot.text,
+    ...(result.snapshot.buttons || []).map((item) => item.text)
+  ].join(" "));
+
+  if (signalIds.has("ecommerce-possible-dropshipping")) indicators.push("lokalny detektor: możliwy model dropshippingowy");
+  if (signalIds.has("ecommerce-extreme-discounts")) indicators.push("bardzo wysoki rabat lub przekreślona cena");
+  if (signalIds.has("ecommerce-urgency-pressure")) indicators.push("presja czasu lub ograniczonej dostępności");
+  if (signalIds.has("reviews-repeated-text") || signalIds.has("reviews-generic")) indicators.push("opinie mogą być powtarzalne lub mało konkretne");
+  if (/(?:1|2|3|4)\s*[x×].{0,45}(?:-\s?\d{1,2}%|darmowa\s+wysylka)|rabat\s+ilosciowy/.test(source)) indicators.push("rabaty ilościowe typowe dla ofert jednoproduktowych");
+  if (/(?:1|2|3|4)\s*(?:para|pary|par|sztuka|sztuki|sztuk|zestaw|zestawy).{0,80}(?:oszczedzasz|gratis|najpopularniejs|najbardziej\s+oplacal|oferta\s+specjalna)/.test(source)) {
+    indicators.push("wielopak 1/2/3 sztuki lub pary z rosnącą obietnicą oszczędności");
+  }
+  if (/zostal(?:o|y|a)?\s+(?:tylko\s+)?\d+\s+(?:szt|sztuk|par|egzemplarzy)/.test(source)) indicators.push("komunikat o bardzo małej dostępności produktu");
+  if (/polecane\s+przez\s+(?:ortoped|lekarz|specjalist)|natychmiastowa\s+ulga|lagodz(?:i|ace)\s+bol|redukcj[ae]\s+nacisku|korekcj[ae]\s+postawy/.test(source)) {
+    indicators.push("mocne obietnice zdrowotne lub powołanie się na ekspertów");
+  }
+  if (/\d{3,}\+?\s+zadowolonych\s+klientow.{0,40}\d+\s+miesiecy/.test(source)) indicators.push("duża liczba klientów deklarowana w krótkim czasie");
+  if (/(?:bonus|gratis).{0,35}(?:ebook|e-book|poradnik|kurs|prezent)/.test(source)) indicators.push("cyfrowy bonus dodany do oferty produktu");
+  if (/(?:opinie|reviews?)\s*[:(]?\s*(?:[1-9]\d{3,}|[1-9]\d{2}\s?[+])/.test(source)) indicators.push("nietypowo duża liczba opinii przy niszowym produkcie");
+  if (/czapk[ai].{0,40}(?:wentylator|solar|slonecz)|solar\s+fan\s+cap/.test(source)) indicators.push("generyczny gadżet często odsprzedawany na marketplace’ach");
+  if (/(?:90|100|120)\s+dni.{0,40}(?:zwrot|gwarancj)|platn[aejy].{0,30}(?:gwarancj|ochron[ae])/.test(source)) indicators.push("rozszerzony zwrot lub płatna ochrona jako element sprzedażowy");
+  if (/magazyn\s+w\s+ue|eu\s+warehouse|express\s+dostawa/.test(source)) indicators.push("deklarowany magazyn UE lub dostawa express");
+  const offerProfile = result.snapshot.offerProfile || {};
+  if (offerProfile.struckPrices?.length) indicators.push("widoczna cena przekreślona obok ceny promocyjnej");
+  if (offerProfile.packageOptions?.length >= 2) indicators.push("kilka wariantów ilościowych tej samej oferty");
+  if (offerProfile.countdownTexts?.length) indicators.push("widoczny licznik lub czasowe ograniczenie oferty");
+  if (offerProfile.healthClaims?.length) indicators.push("widoczne obietnice zdrowotne lub eksperckie");
+  return [...new Set(indicators)];
+}
+
+function uniqueSignalTitles(signals) {
+  return [...new Set(signals.map((item) => translateSignal(item).title).filter(Boolean))];
+}
+
+function detectSuspiciousKeywords(snapshot) {
+  const source = [
+    snapshot.title,
+    snapshot.text,
+    ...(snapshot.buttons || []).map((item) => item.text),
+    ...(snapshot.forms || []).flatMap((form) => [
+      form.nearbyText,
+      ...(form.fields || []).flatMap((field) => [field.type, field.name, field.label])
+    ])
+  ].join(" ");
+  const normalized = normalizeGeminiKeywordText(source);
+  const patterns = [
+    ["BLIK", /\bblik\b/],
+    ["CVV/CVC", /\b(?:cvv|cvc)\b/],
+    ["kod SMS", /\b(?:kod\s+sms|sms\s+code)\b/],
+    ["PESEL", /\bpesel\b/],
+    ["hasło", /\b(?:haslo|password)\b/],
+    ["dane karty", /\b(?:numer\s+karty|card\s+number)\b/],
+    ["dopłata", /\b(?:doplac|doplata|doplaty)\b/],
+    ["odbiór paczki", /\b(?:odbierz\s+paczke|paczka\s+czeka|parcel\s+is\s+waiting)\b/],
+    ["blokada konta", /\b(?:konto\s+(?:zostanie\s+)?zablokowane|account\s+suspended)\b/],
+    ["potwierdzenie płatności", /\b(?:potwierdz\s+platnosc|verify\s+payment)\b/],
+    ["fraza odzyskiwania", /\b(?:seed\s+phrase|recovery\s+phrase|private\s+key)\b/],
+    ["presja czasu", /\b(?:ostatnia\s+szansa|tylko\s+dzis|natychmiast|urgent|verify\s+now)\b/]
+  ];
+
+  return patterns.filter(([, pattern]) => pattern.test(normalized)).map(([label]) => label);
+}
+
+function normalizeGeminiKeywordText(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+async function analyzeWithGemini(scanData, visualContext = null) {
+  if (!GEMINI_API_KEY || GEMINI_API_KEY === "TU_WSTAW_SWÓJ_KLUCZ_API") {
+    throw new Error("Gemini API key is not configured");
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), visualContext ? 12000 : 7000);
+  const outputLanguage = lang === "pl" ? "Polish" : "English";
+  const prompt = [
+    "You are an additional website risk reviewer for LegitLens.",
+    "Evaluate only the technical scan summary and, when provided, the current visible webpage screenshot. Do not change or recalculate the existing score.",
+    "A keyword alone is not proof of fraud. Consider combinations of domain, HTTPS, risks and positive signals.",
+    "Classify the actual page context separately. Do not classify an ordinary shop as banking merely because it mentions prices, bank transfer, payment on delivery, invoices, registration or customer accounts.",
+    "Use banking, payment or login only when the page actually performs that sensitive flow or contains matching credential fields. Product catalogs and category pages should normally be ecommerce.",
+    "Separately assess the likely business model. Standard retail usually has a broad, coherent catalog, ordinary per-item pricing and no concentrated direct-response funnel.",
+    "Use possible_dropshipping for an offer that resembles white-label or direct-response resale even when the supplier is not visible. Require at least three aligned indicators such as an extreme crossed-out price, tiered 1/2/3-item bundles, artificial scarcity, a countdown, strong health claims, a digital bonus, unusually large social proof, generic supplier-style imagery or local-warehouse claims.",
+    "If the local detector reports possible dropshipping and at least two other independent commerce indicators support it, do not dismiss it as standard retail unless the data contains strong contrary evidence.",
+    "When a screenshot is attached, inspect visible package tiers, crossed-out prices, urgency banners, repeated stock photos, trust badges, health claims and the overall sales funnel. Visual appearance alone is never proof.",
+    "Never call dropshipping a scam without separate fraud evidence. Use possible_dropshipping when several independent indicators align and explain which indicators caused that conclusion.",
+    `Return concise user-facing text in ${outputLanguage}.`,
+    `Every human-readable value in summary, red_flags, positive_signals, page_context_reason, business_model_reasons and recommendation MUST be written in ${outputLanguage}.`,
+    "Technical scan data:",
+    JSON.stringify(scanData)
+  ].join("\n");
+  const parts = [{ text: prompt }];
+  if (visualContext?.data) {
+    parts.push({
+      inlineData: {
+        mimeType: visualContext.mimeType,
+        data: visualContext.data
+      }
+    });
+  }
+
+  try {
+    const response = await fetch(GEMINI_API_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents: [{
+          role: "user",
+          parts
+        }],
+        generationConfig: {
+          temperature: 0.15,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              risk_level: {
+                type: "STRING",
+                enum: ["low", "medium", "high", "critical"]
+              },
+              summary: { type: "STRING" },
+              red_flags: {
+                type: "ARRAY",
+                items: { type: "STRING" }
+              },
+              positive_signals: {
+                type: "ARRAY",
+                items: { type: "STRING" }
+              },
+              page_context: {
+                type: "STRING",
+                enum: [
+                  "banking", "payment", "login", "marketplace", "courier", "ecommerce", "saas",
+                  "news", "article", "blog", "wiki", "search_engine", "portfolio", "documentation",
+                  "streaming", "forum", "gaming", "community", "business", "education", "government",
+                  "healthcare", "crypto", "social_media", "support", "downloads", "productivity",
+                  "entertainment", "generic"
+                ]
+              },
+              page_context_confidence: {
+                type: "INTEGER",
+                minimum: 0,
+                maximum: 100
+              },
+              page_context_reason: { type: "STRING" },
+              business_model: {
+                type: "STRING",
+                enum: ["standard_retail", "marketplace", "possible_dropshipping", "unclear"]
+              },
+              business_model_confidence: {
+                type: "INTEGER",
+                minimum: 0,
+                maximum: 100
+              },
+              business_model_reasons: {
+                type: "ARRAY",
+                items: { type: "STRING" }
+              },
+              recommendation: { type: "STRING" }
+            },
+            required: [
+              "risk_level",
+              "summary",
+              "red_flags",
+              "positive_signals",
+              "page_context",
+              "page_context_confidence",
+              "page_context_reason",
+              "business_model",
+              "business_model_confidence",
+              "business_model_reasons",
+              "recommendation"
+            ]
+          }
+        }
+      })
+    });
+
+    if (!response.ok) {
+      throw new Error(`Gemini API returned ${response.status}`);
+    }
+
+    const payload = await response.json();
+    const text = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!text) throw new Error("Gemini response is empty");
+    return reconcileGeminiBusinessModel(validateGeminiAnalysis(JSON.parse(text)), scanData);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function reconcileGeminiBusinessModel(analysis, scanData) {
+  if (analysis.page_context !== "ecommerce" || analysis.business_model === "marketplace") return analysis;
+
+  const source = normalizeGeminiKeywordText([
+    ...(scanData.detectedRisks || []),
+    ...(scanData.suspiciousKeywords || [])
+  ].join(" "));
+  const evidencePatterns = [
+    /mozliwy model dropshippingowy|possible dropshipping/,
+    /bardzo wysoki rabat|przekreslona cena|extreme discount/,
+    /wielopak|wariantow ilosciowych|quantity discount|1\/2\/3/,
+    /presja czasu|ograniczonej dostepnosci|licznik|countdown|mala dostepnosc/,
+    /obietnice zdrowotne|eksperckie|health claim/,
+    /cyfrowy bonus|ebook|e-book/,
+    /duza liczba klientow|nietypowo duza liczba opinii|social proof/,
+    /generyczny gadzet|supplier-style|magazyn ue|local warehouse/
+  ];
+  const evidenceCount = evidencePatterns.filter((pattern) => pattern.test(source)).length;
+  const hasLocalDropshippingSignal = evidencePatterns[0].test(source);
+
+  if (!hasLocalDropshippingSignal || evidenceCount < 3 || analysis.business_model === "possible_dropshipping") {
+    return analysis;
+  }
+
+  const fallbackReasons = lang === "pl"
+    ? [
+        "Kilka niezależnych elementów oferty przypomina sprzedaż typu direct-response.",
+        "Model sprzedaży warto potwierdzić, porównując produkt, zdjęcia i cenę w innych sklepach."
+      ]
+    : [
+        "Several independent offer elements resemble a direct-response sales model.",
+        "Confirm the sales model by comparing the product, images and price with other stores."
+      ];
+
+  return {
+    ...analysis,
+    business_model: "possible_dropshipping",
+    business_model_confidence: Math.max(65, Math.min(85, analysis.business_model_confidence || 0)),
+    business_model_reasons: fallbackReasons
+  };
+}
+
+function validateGeminiAnalysis(value) {
+  const allowedRiskLevels = new Set(["low", "medium", "high", "critical"]);
+  const allowedBusinessModels = new Set(["standard_retail", "marketplace", "possible_dropshipping", "unclear"]);
+  const allowedPageContexts = new Set([
+    "banking", "payment", "login", "marketplace", "courier", "ecommerce", "saas",
+    "news", "article", "blog", "wiki", "search_engine", "portfolio", "documentation",
+    "streaming", "forum", "gaming", "community", "business", "education", "government",
+    "healthcare", "crypto", "social_media", "support", "downloads", "productivity",
+    "entertainment", "generic"
+  ]);
+  const riskLevel = allowedRiskLevels.has(value?.risk_level) ? value.risk_level : "medium";
+  return {
+    risk_level: riskLevel,
+    summary: String(value?.summary || "").slice(0, 500),
+    red_flags: normalizeGeminiList(value?.red_flags),
+    positive_signals: normalizeGeminiList(value?.positive_signals),
+    page_context: allowedPageContexts.has(value?.page_context) ? value.page_context : "generic",
+    page_context_confidence: Math.max(0, Math.min(100, Math.round(Number(value?.page_context_confidence) || 0))),
+    page_context_reason: String(value?.page_context_reason || "").slice(0, 300),
+    business_model: allowedBusinessModels.has(value?.business_model) ? value.business_model : "unclear",
+    business_model_confidence: Math.max(0, Math.min(100, Math.round(Number(value?.business_model_confidence) || 0))),
+    business_model_reasons: normalizeGeminiList(value?.business_model_reasons),
+    recommendation: String(value?.recommendation || "").slice(0, 500),
+    analysis_mode: value?.analysis_mode === "technical_and_visual" ? "technical_and_visual" : "technical"
+  };
+}
+
+function normalizeGeminiList(items) {
+  if (!Array.isArray(items)) return [];
+  return items.map((item) => String(item || "").trim()).filter(Boolean).slice(0, 3);
+}
+
+function renderGeminiAnalysis(analysis) {
+  if (!analysis) return "";
+  if (analysis.status === "loading") {
+    return `
+      <section class="summary-card compact ai-card">
+        <div class="ai-head">
+          <h3>${escapeHtml(ui("aiAnalysis"))}</h3>
+          <span class="ai-pill loading">${escapeHtml(ui("aiLoadingBadge"))}</span>
+        </div>
+        <p>${escapeHtml(ui("aiLoadingBackground"))}</p>
+      </section>
+    `;
+  }
+
+  if (analysis.status !== "success") {
+    return `
+      <section class="summary-card compact ai-card">
+        <div class="ai-head">
+          <h3>${escapeHtml(ui("aiAnalysis"))}</h3>
+          <span class="ai-pill off">${escapeHtml(ui("aiUnavailableBadge"))}</span>
+        </div>
+        <p>${escapeHtml(analysis.message || ui("aiUnavailable"))}</p>
+      </section>
+    `;
+  }
+
+  const data = analysis.data;
+  return `
+    <section class="summary-card compact ai-card">
+      <div class="ai-head">
+        <h3>${escapeHtml(ui("aiAnalysis"))}</h3>
+        <span class="ai-pill ${escapeHtml(data.risk_level)}">${escapeHtml(aiRiskLabel(data.risk_level))}</span>
+      </div>
+      <div class="ai-analysis-mode">
+        <span>${escapeHtml(data.analysis_mode === "technical_and_visual" ? ui("aiModeVisual") : ui("aiModeTechnical"))}</span>
+      </div>
+      <p class="ai-summary">${escapeHtml(data.summary)}</p>
+      ${renderBusinessModel(data)}
+      ${renderGeminiList(ui("aiRedFlags"), data.red_flags, "risk")}
+      ${renderGeminiList(ui("aiPositiveSignals"), data.positive_signals, "positive")}
+      <div class="ai-recommendation">
+        <span>${escapeHtml(ui("recommendation"))}</span>
+        <strong>${escapeHtml(data.recommendation)}</strong>
+      </div>
+    </section>
+  `;
+}
+
+function renderBusinessModel(data) {
+  if (!data?.business_model || data.business_model === "unclear") return "";
+  return `
+    <div class="ai-context-row business-model-row ${escapeHtml(data.business_model)}">
+      <div>
+        <span>${escapeHtml(ui("aiBusinessModel"))}</span>
+        <strong>${escapeHtml(aiBusinessModelLabel(data.business_model))}</strong>
+      </div>
+      <div>
+        <span>${escapeHtml(ui("confidence"))}</span>
+        <strong>${escapeHtml(`${data.business_model_confidence}%`)}</strong>
+      </div>
+    </div>
+    ${renderGeminiList(ui("aiBusinessModelReasons"), data.business_model_reasons, data.business_model === "possible_dropshipping" ? "risk" : "positive")}
+  `;
+}
+
+function aiBusinessModelLabel(model) {
+  const labels = {
+    standard_retail: ui("aiModelRetail"),
+    marketplace: ui("aiModelMarketplace"),
+    possible_dropshipping: ui("aiModelDropshipping"),
+    unclear: ui("aiModelUnclear")
+  };
+  return labels[model] || labels.unclear;
+}
+
+function renderGeminiList(title, items, tone) {
+  if (!Array.isArray(items) || !items.length) return "";
+  return `
+    <div class="ai-list ${escapeHtml(tone)}">
+      <span>${escapeHtml(title)}</span>
+      ${items.map((item) => `<small>${escapeHtml(item)}</small>`).join("")}
+    </div>
+  `;
+}
+
+function aiRiskLabel(riskLevel) {
+  const labels = {
+    low: ui("aiRiskLow"),
+    medium: ui("aiRiskMedium"),
+    high: ui("aiRiskHigh"),
+    critical: ui("aiRiskCritical")
+  };
+  return labels[riskLevel] || labels.medium;
 }
 
 function renderDetailList(title, items) {
@@ -842,6 +1527,30 @@ function ui(key) {
     scan: { pl: "Skanuj", en: "Scan" },
     intro: { pl: "Otwórz stronę i kliknij Skanuj.", en: "Open any website and click Scan." },
     scanning: { pl: "Skanuję stronę...", en: "Scanning page..." },
+    aiAnalysis: { pl: "Analiza AI", en: "AI analysis" },
+    aiLoadingBadge: { pl: "Analiza", en: "Analyzing" },
+    aiLoading: { pl: "Gemini analizuje techniczne podsumowanie i bezpieczny kontekst strony.", en: "Gemini is analyzing the technical summary and safe page context." },
+    aiLoadingBackground: { pl: "Pełne podsumowanie jest już gotowe. AI dobiera dokładność analizy w tle.", en: "The full summary is ready. AI is selecting the appropriate analysis depth in the background." },
+    aiUnavailableBadge: { pl: "Niedostępna", en: "Unavailable" },
+    aiUnavailable: { pl: "Analiza AI chwilowo niedostępna. Wynik podstawowy nadal działa.", en: "AI analysis is temporarily unavailable. The basic result still works." },
+    baseScoreAiPending: { pl: "Wynik lokalny gotowy · AI analizuje w tle", en: "Local score ready · AI is analyzing in the background" },
+    baseScoreOnly: { pl: "Wynik lokalny", en: "Local score" },
+    aiScoreIncluded: { pl: "Wynik wsparty analizą AI", en: "Score supported by AI analysis" },
+    aiScoreCached: { pl: "Wynik wsparty AI · zapisany dla tego adresu", en: "AI-supported score · cached for this address" },
+    aiBusinessModel: { pl: "Model sprzedaży", en: "Sales model" },
+    aiBusinessModelReasons: { pl: "Dlaczego tak oceniono model", en: "Why this model was detected" },
+    aiModeTechnical: { pl: "Analiza kodu i sygnałów strony", en: "Code and page-signal analysis" },
+    aiModeVisual: { pl: "Analiza kodu, sygnałów i widoku strony", en: "Code, signals and visual analysis" },
+    aiModelRetail: { pl: "Standardowa sprzedaż", en: "Standard retail" },
+    aiModelMarketplace: { pl: "Marketplace", en: "Marketplace" },
+    aiModelDropshipping: { pl: "Możliwy dropshipping", en: "Possible dropshipping" },
+    aiModelUnclear: { pl: "Niejasny", en: "Unclear" },
+    aiRedFlags: { pl: "Sygnały ostrzegawcze", en: "Red flags" },
+    aiPositiveSignals: { pl: "Pozytywne sygnały", en: "Positive signals" },
+    aiRiskLow: { pl: "Niskie ryzyko", en: "Low risk" },
+    aiRiskMedium: { pl: "Średnie ryzyko", en: "Medium risk" },
+    aiRiskHigh: { pl: "Wysokie ryzyko", en: "High risk" },
+    aiRiskCritical: { pl: "Krytyczne", en: "Critical" },
     safetyNoteTitle: { pl: "Pamiętaj", en: "Remember" },
     safetyNoteBody: { pl: "Nawet wysoki wynik nie jest gwarancją. Nie działaj pod presją: sprawdź domenę, sprzedawcę i płatność poza tą stroną.", en: "Even a high score is not a guarantee. Do not act under pressure: verify the domain, seller and payment outside this page." },
     copied: { pl: "Skopiowano", en: "Copied" },
@@ -1074,6 +1783,17 @@ function collectPageSnapshot() {
       selector: selectorFor(frame)
     };
   });
+  const compactTexts = (selector, limit, pattern) => safeQuery(selector, limit)
+    .map((node) => visibleText(node).slice(0, 180))
+    .filter((value) => value && pattern.test(value))
+    .slice(0, 12);
+  const offerProfile = {
+    struckPrices: compactTexts("del, s, strike, [class*='old-price'], [class*='compare-at'], [class*='regular-price']", 100, /\d[\d\s,.]*\s?(?:zł|zl|pln|eur|usd|gbp|€|\$)/i),
+    packageOptions: compactTexts("label, option, [role='radio'], [class*='variant'], [class*='bundle'], [class*='package']", 260, /\b(?:1|2|3|4)\s*(?:x|×|para|pary|par|sztuka|sztuki|sztuk|zestaw|zestawy)\b/i),
+    countdownTexts: compactTexts("[class*='countdown'], [class*='timer'], [id*='countdown'], [id*='timer'], [data-countdown]", 80, /.+/),
+    healthClaims: compactTexts("h1, h2, h3, p, li, strong, [class*='benefit']", 500, /polecane\s+przez\s+(?:ortoped|lekarz|specjalist)|natychmiastowa\s+ulga|łagodz|lagodz|redukcj[ae]\s+nacisku|korekcj[ae]\s+postawy/i),
+    socialProofClaims: compactTexts("h1, h2, h3, p, li, strong, [class*='review'], [class*='social-proof']", 500, /\d{3,}\+?\s+(?:zadowolonych\s+)?klient|(?:opinie|recenzje|reviews?)\s*[:(]?\s*\d{3,}/i)
+  };
 
   return {
     url: location.href,
@@ -1090,6 +1810,7 @@ function collectPageSnapshot() {
     paragraphs: safeQuery("p, li, article", 300).map((item) => ({ text: visibleText(item), selector: selectorFor(item) })),
     images: [...document.images].slice(0, 200).map((img) => ({ src: img.currentSrc || img.src, alt: img.alt || "", selector: selectorFor(img) })),
     meta: safeQuery("meta", 120).map((meta) => ({ name: meta.name || meta.property || "", content: meta.content || "" })),
+    offerProfile,
     resources: collectResources(),
     collectedAt: new Date().toISOString(),
     origin: pageUrl.origin
